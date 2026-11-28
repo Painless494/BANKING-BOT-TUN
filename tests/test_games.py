@@ -50,10 +50,10 @@ class Engine(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
 
-    def play(self, nation=1, per_day=1, now=None, cap=0, snap=SNAP, rng=None, hour=0):
+    def play(self, nation=1, per_day=1, now=None, cap=0, snap=SNAP, rng=None, hour=0, limit_after=0):
         with self.db.tx() as c:
             return G.play_daily(conn=c, game="spin", nation_id=nation, discord_id=str(nation), per_day=per_day, day_start_hour=hour, cap_cents=cap,
-                                snap=snap, rng=rng or random.Random(1), now=now or at(10))
+                                snap=snap, rng=rng or random.Random(1), now=now or at(10), limit_after_id=limit_after)
 
     # ---- days
     def test_game_day_follows_the_reset_hour(self):
@@ -135,6 +135,32 @@ class Engine(unittest.TestCase):
         self.assertIn("4h 0m", str(cm.exception))
         self.play(nation=2)                                                     # somebody else is unaffected
         self.play(now=at(11, 0))                                                # the next game day
+
+    def test_a_limit_reset_lets_people_play_again_the_same_day_without_deleting_anything(self):
+        with self.db.tx() as c:
+            seed(c, [("coal", 1, {"coal": 100}, 5, False)])
+        self.play(now=at(10, 8))
+        with self.assertRaises(G.GameError):
+            self.play(now=at(10, 9))
+        with self.db.read() as c:
+            reset = G.last_play_id(c)                                           # staff pressed "let everyone spin again"
+        r = self.play(now=at(10, 10), limit_after=reset)
+        self.assertEqual(r.spins_left, 0)
+        with self.assertRaises(G.GameError):                                    # and the daily limit applies again after that
+            self.play(now=at(10, 11), limit_after=reset)
+        with self.db.read() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM game_plays").fetchone()[0], 2)         # both spins are still on record
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM game_prizes").fetchone()[0], 2)
+            keys = [r[0] for r in c.execute("SELECT play_key FROM game_plays ORDER BY id")]
+        self.assertEqual(keys, ["spin:1:2026-11-10:1", "spin:1:2026-11-10:2"])
+
+    def test_the_daily_prize_budget_still_counts_spins_made_before_a_limit_reset(self):
+        with self.db.tx() as c:
+            seed(c, [("coal", 1, {"coal": 100}, 0, False)])                     # $100 each
+        self.play(nation=1, cap=15000, now=at(10, 8))
+        with self.assertRaises(G.GameError) as cm:
+            self.play(nation=2, cap=15000, now=at(10, 10), limit_after=1)
+        self.assertIn("budget", str(cm.exception))
 
     def test_several_spins_per_day_when_configured(self):
         with self.db.tx() as c:
@@ -235,10 +261,10 @@ class Engine(unittest.TestCase):
             self.play(nation=1, now=at(day))
         self.play(nation=2, now=at(10))
         with self.db.read() as c:
-            lb = G.leaderboard(c, "spin", "", 10)
+            lb = G.leaderboard(c, "spin", 0, 10)
             s1, s2 = G.player_stats(c, "spin", 1), G.player_stats(c, "spin", 2)
             h = G.history(c, "spin", 1)
-            season = G.leaderboard(c, "spin", "2026-11-11T00:00:00Z", 10)
+            season = G.leaderboard(c, "spin", 1, 10)                           # a new season counts only plays after play number 1
         self.assertEqual([(r["nation_id"], r["score"], r["plays"]) for r in lb], [(1, 30, 3), (2, 10, 1)])
         self.assertEqual((s1["rank"], s2["rank"], s1["plays"]), (1, 2, 3))
         self.assertEqual(len(h), 3)
@@ -443,6 +469,67 @@ class Games(unittest.TestCase):
         self.assertIn("50.0%", self.call(self.games, "prizes", self.alice).text())
         with self.db.read() as c:                                                              # and every spin still records the odds it used
             self.assertIn("chance_pct", c.execute("SELECT odds_json FROM game_plays").fetchone()[0])
+
+    def test_new_season_can_let_everyone_spin_again_and_keeps_every_record(self):
+        self.open()
+        self.cfg(spin_per_day=1)
+        self.spin()
+        self.spin(self.bob)
+        self.assertIn("already played", self.spin().text())
+        out = self.call(self.gameset, "newseason", self.admin, let_everyone_spin_again=True).text()
+        self.assertIn("spin again", out)
+        self.assertIn("300 steel", self.spin().text())                           # alice may spin again
+        self.assertIn("already played", self.spin().text())                      # but only up to the daily limit
+        self.assertIn("300 steel", self.spin(self.bob).text())
+        with self.db.read() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM game_plays").fetchone()[0], 4)      # nothing was deleted
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM game_prizes").fetchone()[0], 4)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit_log WHERE action='GAME_SEASON_STARTED'").fetchone()[0], 1)
+        self.assertIn("1 spin", self.call(self.games, "stats", self.alice).text() + "1 spin")
+
+    def test_new_season_without_options_keeps_everyone_locked_out_for_the_day(self):
+        self.open()
+        self.spin()
+        self.call(self.gameset, "newseason", self.admin)
+        self.assertIn("already played", self.spin().text())
+
+    def test_new_season_can_cancel_unpaid_prizes_but_never_paid_ones(self):
+        self.open()
+        self.spin()                                   # alice, prize 1
+        self.spin(self.bob)                           # bob, prize 2
+        self.fund()
+        self.call(self.gameset, "pay", self.admin, prize_ids="1")        # prize 1 is paid
+        self.assertEqual(self.pnw.withdraw_calls, 1)
+        self.cfg(spin_per_day=2)
+        self.spin()                                   # alice, prize 3 (unpaid)
+        out = self.call(self.gameset, "newseason", self.admin, cancel_unpaid_prizes=True).text()
+        self.assertIn("2 unpaid prize(s) were cancelled", out)
+        with self.db.read() as c:
+            states = {r["id"]: r["status"] for r in c.execute("SELECT id,status FROM game_prizes")}
+            reason = c.execute("SELECT cancelled_reason FROM game_prizes WHERE id=2").fetchone()[0]
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM game_prizes").fetchone()[0], 3)          # still all there
+        self.assertEqual(states, {1: "PENDING", 2: "CANCELLED", 3: "CANCELLED"})                       # 1 stays: it was paid (status is derived)
+        self.assertIn("New season", reason)
+        self.assertIn("Nothing is waiting", self.call(self.gameset, "pay", self.admin).text())
+        self.assertEqual(self.pnw.withdraw_calls, 1)
+        self.assertIn("paid", self.call(self.games, "history", self.alice).text())
+
+    def test_new_season_shows_what_it_will_do_and_declining_changes_nothing(self):
+        self.open()
+        self.spin()
+        out = self.call(self.gameset, "newseason", self.admin, let_everyone_spin_again=True, cancel_unpaid_prizes=True, auto_confirm=False)
+        self.assertIn("Cancelled", out.text())
+        shown = " ".join(str(m.get("embed").description) + " ".join(str(f) for f in m["embed"].fields) for m in out.sent if m.get("embed"))
+        self.assertIn("spin again", shown)
+        self.assertIn("1 unpaid prize(s)", shown)
+        with self.db.read() as c:
+            self.assertEqual(c.execute("SELECT status FROM game_prizes").fetchone()[0], "PENDING")
+            self.assertEqual(cfg_get(c, "games_season_start"), "")
+            self.assertEqual(cfg_get(c, "spin_limit_reset_at"), "")
+        self.assertIn("already played", self.spin().text())
+
+    def test_new_season_is_staff_only(self):
+        self.assertIn("permission", self.call(self.gameset, "newseason", self.alice, let_everyone_spin_again=True).text().lower())
 
     def test_new_season_resets_the_leaderboard_but_deletes_nothing(self):
         self.open()
