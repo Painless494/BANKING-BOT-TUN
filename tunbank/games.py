@@ -202,8 +202,18 @@ def _draw(pool: list, rng) -> Outcome:
     return pool[-1]                                                          # unreachable; keeps the function total
 
 
+def last_play_id(conn) -> int:
+    """A marker for "from now on": plays are numbered, so unlike a clock time it can never tie with a play made in the same second."""
+    return conn.execute("SELECT COALESCE(MAX(id),0) FROM game_plays").fetchone()[0]
+
+
+def used_today(conn, game: str, nation_id: int, day: str, after_id: int = 0) -> int:
+    """Plays that count toward today's limit: those after the last "let everyone spin again" (nothing is ever deleted)."""
+    return conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND day_key=? AND id>?", (game, nation_id, day, after_id)).fetchone()[0]
+
+
 def play_daily(conn, *, game: str, nation_id: int, discord_id: str, per_day: int, day_start_hour: int, cap_cents: int, snap,
-               rng=None, now: dt.datetime | None = None) -> PlayResult:
+               rng=None, now: dt.datetime | None = None, limit_after_id: int = 0) -> PlayResult:
     """One play of a daily game, all inside the caller's transaction: check the limit, apply the prize cap, draw, record.
 
     The draw uses the operating system's secure random source. The daily limit is enforced twice: by counting, and by the UNIQUE
@@ -211,7 +221,8 @@ def play_daily(conn, *, game: str, nation_id: int, discord_id: str, per_day: int
     rng = rng or secrets.SystemRandom()
     now = now or utcnow()
     day = day_key(now, day_start_hour)
-    used = conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND day_key=?", (game, nation_id, day)).fetchone()[0]
+    used = used_today(conn, game, nation_id, day, limit_after_id)
+    total_today = conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND day_key=?", (game, nation_id, day)).fetchone()[0]
     if used >= max(per_day, 0):
         raise GameError(f"You have already played today. Come back in **{until(now, next_reset(now, day_start_hour))}**.")
     outcomes = [o for o in load_outcomes(conn, game) if o.weight > 0]
@@ -247,7 +258,7 @@ def play_daily(conn, *, game: str, nation_id: int, discord_id: str, per_day: int
         cur = conn.execute(
             "INSERT INTO game_plays(game,play_key,nation_id,discord_id,played_at,day_key,outcome_id,outcome_label,amounts_json,value_cents,score,jackpot,"
             "odds_json,price_snapshot_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (game, f"{game}:{nation_id}:{day}:{used + 1}", nation_id, str(discord_id), now.strftime(ISO_FMT), day, won.id, won.label, jdump(won.amounts), value,
+            (game, f"{game}:{nation_id}:{day}:{total_today + 1}", nation_id, str(discord_id), now.strftime(ISO_FMT), day, won.id, won.label, jdump(won.amounts), value,
              won.score, int(won.jackpot), odds_json, getattr(snap, "id", None)))
     except sqlite3.IntegrityError:
         raise GameError("You have already played today.") from None
@@ -306,26 +317,25 @@ def cancel_prize(conn, prize_id: int, actor: str, reason: str) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------- stats
-def player_stats(conn, game: str, nation_id: int, since: str = "") -> dict:
-    since = since or ""
+def player_stats(conn, game: str, nation_id: int, after_id: int = 0) -> dict:
     r = conn.execute("SELECT COUNT(*) n, COALESCE(SUM(score),0) s, COALESCE(SUM(value_cents),0) v, MAX(played_at) last FROM game_plays "
-                     "WHERE game=? AND nation_id=? AND played_at>?", (game, nation_id, since)).fetchone()
+                     "WHERE game=? AND nation_id=? AND id>?", (game, nation_id, after_id)).fetchone()
     rank = None
     if r["n"]:
-        rank = conn.execute("SELECT COUNT(*)+1 FROM (SELECT nation_id, SUM(score) s FROM game_plays WHERE game=? AND played_at>? GROUP BY nation_id "
-                            "HAVING s > ?)", (game, since, r["s"])).fetchone()[0]
-    wins = conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND played_at>? AND amounts_json!='{}'", (game, nation_id, since)).fetchone()[0]
-    best = conn.execute("SELECT outcome_label, value_cents FROM game_plays WHERE game=? AND nation_id=? AND played_at>? ORDER BY score DESC, id DESC LIMIT 1",
-                        (game, nation_id, since)).fetchone()
+        rank = conn.execute("SELECT COUNT(*)+1 FROM (SELECT nation_id, SUM(score) s FROM game_plays WHERE game=? AND id>? GROUP BY nation_id "
+                            "HAVING s > ?)", (game, after_id, r["s"])).fetchone()[0]
+    wins = conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND id>? AND amounts_json!='{}'", (game, nation_id, after_id)).fetchone()[0]
+    best = conn.execute("SELECT outcome_label, value_cents FROM game_plays WHERE game=? AND nation_id=? AND id>? ORDER BY score DESC, id DESC LIMIT 1",
+                        (game, nation_id, after_id)).fetchone()
     return {"plays": r["n"], "score": r["s"], "value_cents": r["v"], "last": r["last"], "rank": rank, "wins": wins,
             "best": best["outcome_label"] if best and r["n"] else None}
 
 
-def leaderboard(conn, game: str, since: str, limit: int) -> list:
+def leaderboard(conn, game: str, after_id: int, limit: int) -> list:
     rows = conn.execute("SELECT g.nation_id, COUNT(*) plays, SUM(g.score) score, COALESCE(SUM(g.value_cents),0) value_cents, "
                         "(SELECT discord_id FROM members m WHERE m.nation_id=g.nation_id) did, (SELECT nation_name FROM members m WHERE m.nation_id=g.nation_id) nname "
-                        "FROM game_plays g WHERE g.game=? AND g.played_at>? GROUP BY g.nation_id HAVING score>0 "
-                        "ORDER BY score DESC, plays ASC, MIN(g.id) ASC LIMIT ?", (game, since or "", max(1, min(limit, 25)))).fetchall()
+                        "FROM game_plays g WHERE g.game=? AND g.id>? GROUP BY g.nation_id HAVING score>0 "
+                        "ORDER BY score DESC, plays ASC, MIN(g.id) ASC LIMIT ?", (game, after_id, max(1, min(limit, 25)))).fetchall()
     return [dict(r) for r in rows]
 
 

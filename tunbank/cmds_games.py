@@ -41,6 +41,9 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
     def uid(i) -> str:
         return str(i.user.id)
 
+    def marker(text: str) -> int:
+        return int(text) if str(text).strip().isdigit() else 0
+
     def settings() -> dict:
         with svc.db.read() as conn:
             return {
@@ -48,7 +51,8 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
                 "hour": min(max(cfg_int(conn, "games_day_start_hour_utc"), 0), 23), "cap": cfg_int(conn, "spin_daily_prize_cap") * 100,
                 "anim": cfg_int(conn, "spin_animation") == 1, "odds": cfg_int(conn, "games_show_odds") == 1, "stay": cfg_int(conn, "spin_panel_stay_last") == 1, "role": cfg_get(conn, "games_play_role_id").strip(),
                 "public": cfg_get(conn, "games_public_results") or "all", "announce": cfg_get(conn, "games_announce_channel_id").strip(),
-                "season": cfg_get(conn, "games_season_start"), "board": max(cfg_int(conn, "games_leaderboard_size"), 1),
+                "season_set": cfg_get(conn, "games_season_start").strip() != "", "season": marker(cfg_get(conn, "games_season_start")),
+                "limit_after": marker(cfg_get(conn, "spin_limit_reset_at")), "board": max(cfg_int(conn, "games_leaderboard_size"), 1),
             }
 
     def who(member) -> str:
@@ -77,7 +81,7 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
         def work():
             with svc.db.tx() as conn:
                 return G.play_daily(conn, game=GAME, nation_id=member["nation_id"], discord_id=uid(interaction), per_day=st["per_day"],
-                                    day_start_hour=st["hour"], cap_cents=st["cap"], snap=snap)
+                                    day_start_hour=st["hour"], cap_cents=st["cap"], snap=snap, limit_after_id=st["limit_after"])
         try:
             res = await asyncio.to_thread(work)
         except G.GameError as exc:
@@ -260,10 +264,10 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
             life = G.player_stats(conn, GAME, member["nation_id"], "")
             pend = conn.execute("SELECT COUNT(*) FROM game_prizes p WHERE p.nation_id=? AND p.status='PENDING' AND p.batch_id IS NULL", (member["nation_id"],)).fetchone()[0]
             day = G.day_key(utcnow(), st["hour"])
-            today = conn.execute("SELECT COUNT(*) FROM game_plays WHERE game=? AND nation_id=? AND day_key=?", (GAME, member["nation_id"], day)).fetchone()[0]
+            today = G.used_today(conn, GAME, member["nation_id"], day, st["limit_after"])
         c = A.Card(f"📊 {who(member)}: spin stats", "", A.BLUE)
-        c.add("This season" if st["season"] else "All time", f"**{s['score']:,}** points · {s['plays']} spins" + (f" · rank #{s['rank']}" if s["rank"] else ""))
-        if st["season"]:
+        c.add("This season" if st["season_set"] else "All time", f"**{s['score']:,}** points · {s['plays']} spins" + (f" · rank #{s['rank']}" if s["rank"] else ""))
+        if st["season_set"]:
             c.add("All time", f"{life['score']:,} points · {life['plays']} spins", True)
         c.add("Prizes won", f"{life['wins']} · worth {fmt.dollars(life['value_cents'])}", True)
         if pend:
@@ -287,10 +291,11 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
 
     async def show_board(interaction, period: str):
         st = settings()
-        since = st["season"] if period == "season" else ""
+        seasonal = period == "season" and st["season_set"]
+        after = st["season"] if seasonal else 0
         with svc.db.read() as conn:
-            rows = G.leaderboard(conn, GAME, since, st["board"])
-        c = A.Card("🏆 Spin leaderboard", ("Since the season started" if since else "All time"), A.ORANGE)
+            rows = G.leaderboard(conn, GAME, after, st["board"])
+        c = A.Card("🏆 Spin leaderboard", ("Since the season started" if seasonal else "All time"), A.ORANGE)
         if not rows:
             c.description += "\n\nNo scores yet. Be the first to spin!"
         else:
@@ -534,23 +539,54 @@ def register(games: app_commands.Group, gameset: app_commands.Group, svc: Servic
             return await reply(interaction, "I couldn't post there. Check that I can send messages and embeds in that channel.")
         await reply(interaction, f"The spin panel is posted in {getattr(target, 'mention', 'this channel')}.")
 
-    @gameset.command(name="newseason", description="MINISTER: start a fresh leaderboard (nothing is deleted; all-time stays available)")
-    async def newseason(interaction: discord.Interaction):
+    @gameset.command(name="newseason", description="MINISTER: start a fresh leaderboard; optionally let everyone spin again / cancel unpaid prizes")
+    @app_commands.describe(let_everyone_spin_again="Everyone who already spun today may spin again (their old spins stay on record)",
+                           cancel_unpaid_prizes="Also cancel prizes nobody has paid yet (paid prizes are never touched; the reason is kept)")
+    async def newseason(interaction: discord.Interaction, let_everyone_spin_again: bool = False, cancel_unpaid_prizes: bool = False):
         if not await need(svc, interaction, "MINISTER"):
             return
         await thinking(interaction)                          # the confirmation screen is sent as a follow-up, which needs the interaction acknowledged first
-        card = A.Card("🏁 Start a new season?", "The leaderboard starts again from zero. **Nothing is deleted**: every spin and prize stays on record "
-                      "and `/games leaderboard period:All time` still shows everything.", A.ORANGE)
+
+        def look():
+            with svc.db.tx() as conn:
+                G.refresh_payments(conn)
+            with svc.db.read() as conn:
+                return G.payable_prizes(conn, GAME, limit=100000)
+        unpaid = await asyncio.to_thread(look) if cancel_unpaid_prizes else []
+        card = A.Card("🏁 Start a new season?", "**Nothing is ever deleted.** Every spin and prize stays on record, and `/games leaderboard period:All time` still shows everything.", A.ORANGE)
+        todo = ["The leaderboard starts again from zero."]
+        if let_everyone_spin_again:
+            todo.append("Everyone who already spun today may **spin again** (up to the daily limit).")
+        if cancel_unpaid_prizes:
+            todo.append(f"**{len(unpaid)} unpaid prize(s) worth {fmt.amounts_with_value(_sum(unpaid), None)} are cancelled.** The winners will not be paid them. "
+                        "Prizes already paid or being sent are not touched." if unpaid else "There are no unpaid prizes to cancel.")
+        card.add("This will", "\n".join(f"• {t}" for t in todo)[:1000])
         if not await confirm(svc, interaction, card):
-            return await reply(interaction, "Cancelled. The leaderboard was not changed.")
+            return await reply(interaction, "Cancelled. Nothing was changed.")
+        actor = uid(interaction)
 
         def go():
+            cancelled = 0
             with svc.db.tx() as conn:
+                mark = str(G.last_play_id(conn))                       # "from now on": every spin so far is before the marker, every later one after
                 old = cfg_get(conn, "games_season_start")
-                cfg_set(conn, "games_season_start", L.now_iso(), uid(interaction))
-                L.audit(conn, uid(interaction), "GAME_SEASON_STARTED", GAME, {"previous_start": old})
-        await asyncio.to_thread(go)
-        await reply(interaction, "A new season has started. The leaderboard is empty.")
+                cfg_set(conn, "games_season_start", mark, actor)
+                if let_everyone_spin_again:
+                    cfg_set(conn, "spin_limit_reset_at", mark, actor)
+                if cancel_unpaid_prizes:
+                    G.refresh_payments(conn)
+                    for p in G.payable_prizes(conn, GAME, limit=100000):          # re-checked now: anything paid since the preview is left alone
+                        G.cancel_prize(conn, p["id"], actor, "New season: unpaid prizes cancelled")
+                        cancelled += 1
+                L.audit(conn, actor, "GAME_SEASON_STARTED", GAME, {"previous_start": old, "spins_reset": let_everyone_spin_again, "prizes_cancelled": cancelled})
+            return cancelled
+        cancelled = await asyncio.to_thread(go)
+        done = ["A new season has started. The leaderboard is empty."]
+        if let_everyone_spin_again:
+            done.append("Everyone can spin again.")
+        if cancel_unpaid_prizes:
+            done.append(f"{cancelled} unpaid prize(s) were cancelled.")
+        await reply(interaction, " ".join(done))
 
     # ------------------------------------------------------------------------------------------------ staff: paying prizes
     def parse_ids(text: str) -> list:

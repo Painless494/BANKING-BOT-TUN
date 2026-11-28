@@ -125,6 +125,7 @@ SETTINGS: dict = {
                               zero="No cap"),
     "spin_panel_title": S(G_GAMES, "Spin panel title", "text", "Shown at the top of the spin panel"),
     "spin_panel_text": S(G_GAMES, "Spin panel text", "text", "Shown on the spin panel"),
+    "spin_limit_reset_at": S(G_GAMES, "Spin limit restarted at", "hidden", "Set by /gameset newseason"),
     "spin_panel_stay_last": S(G_GAMES, "Panel stays the last message", "toggle", "Move the panel back below any new message in its channel"),
     "spin_panel_min_seconds": S(G_GAMES, "Panel: least seconds between moves", "count", "Protects a busy channel from constant re-posting"),
     "games_show_odds": S(G_GAMES, "Members can see the odds", "toggle", "Off: members see the prizes only, never the chances. Staff always see the odds in /gameset show"),
