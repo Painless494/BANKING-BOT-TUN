@@ -19,7 +19,12 @@
    `spin_panel_min_seconds` (default 8) so a busy channel is not hammered. Switch off with `/gameset configure panel_stays_last:False`.
    The panel's own post never triggers a move. This needs no extra Discord permission (the bot only learns that a message was posted, not what it says).
 5. `/gameset payouts` lists prizes waiting. `/gameset pay` pays them (see below). `/gameset cancel` cancels an unpaid prize (reason kept).
-6. `/gameset newseason` restarts the leaderboard. Nothing is deleted.
+6. `/gameset newseason` restarts the leaderboard. **Nothing is ever deleted.** Two options:
+   * `let_everyone_spin_again:True`: everyone who already spun today may spin again (still limited to the daily number). Their earlier spins
+     stay on record.
+   * `cancel_unpaid_prizes:True`: also cancels prizes nobody has paid yet (the confirmation tells you how many and their value). Paid prizes and
+     prizes being sent are never touched; each cancelled prize keeps its reason in the record.
+   Spins and prizes are deliberately never wiped: an unpaid prize is money the alliance owes, and paid prizes are tied to real bank transfers.
 
 ## How prizes are paid (money safety)
 A spin **never creates or moves money**. It records a prize: what the alliance owes. `/gameset pay` turns prizes into a normal **bulk batch**,
