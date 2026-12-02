@@ -38,7 +38,7 @@ def _plt():
         import matplotlib.pyplot as plt
         return plt
     except ImportError as exc:  # pragma: no cover
-        raise ChartError("Charts need the 'matplotlib' package. Run: pip install -r requirements.txt") from exc
+        raise ChartError("Charts are not installed on this host (a small-disk install). Banking is unaffected; install requirements.txt to enable charts") from exc
 
 
 def _money_fmt(v, _pos=None):

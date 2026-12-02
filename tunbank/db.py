@@ -46,7 +46,24 @@ class Database:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")  # safety over speed
         conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA journal_size_limit = 16777216")   # after a checkpoint the WAL file shrinks back to at most 16 MB instead of staying huge
         return conn
+
+    # Functions called (best effort, never raising) when a write fails because the disk or the database is full. The storage monitor
+    # registers one, so administrators are warned at once, even though nothing can be written to the database at that moment.
+    fault_hooks: list = []
+
+    @staticmethod
+    def is_full_error(exc: BaseException) -> bool:
+        return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("disk is full", "database or disk is full", "database is full"))
+
+    def _note_fault(self, exc: BaseException) -> None:
+        if self.is_full_error(exc):
+            for hook in list(Database.fault_hooks):
+                try:
+                    hook(self, exc)
+                except Exception:  # noqa: BLE001
+                    pass
 
     @contextlib.contextmanager
     def tx(self):
@@ -54,11 +71,24 @@ class Database:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self.conn
-            except BaseException:
-                self.conn.execute("ROLLBACK")
+            except BaseException as exc:
+                self._rollback()
+                self._note_fault(exc)
                 raise
             else:
-                self.conn.execute("COMMIT")
+                try:
+                    self.conn.execute("COMMIT")
+                except BaseException as exc:
+                    self._rollback()                      # a failed COMMIT (for example a full disk) must never leave a transaction open
+                    self._note_fault(exc)
+                    raise
+
+    def _rollback(self) -> None:
+        try:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
     @contextlib.contextmanager
     def read(self):
@@ -73,7 +103,64 @@ class Database:
                 pass
             self.conn.close()
 
+    # ------------------------------------------------------------ maintenance
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple:
+        """Merge the WAL into the database file. TRUNCATE also shrinks the WAL file. Returns (busy, wal_pages, checkpointed_pages)."""
+        if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise DatabaseError("unknown checkpoint mode")
+        with self._lock:
+            r = self.conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        return tuple(r)
+
+    def vacuum(self) -> None:
+        """Rebuild the file so deleted pages are given back to the disk. Holds the database lock (banking waits) and needs free space of about
+        the database's size: the caller (storage.maintenance) checks both BEFORE calling this."""
+        with self._lock:
+            if self.conn.in_transaction:
+                raise DatabaseError("a transaction is open; not vacuuming")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def file_sizes(self) -> dict:
+        def size(p: Path) -> int:
+            try:
+                return p.stat().st_size
+            except OSError:
+                return 0
+        return {"db": size(self.path), "wal": size(self.path.with_name(self.path.name + "-wal")), "shm": size(self.path.with_name(self.path.name + "-shm"))}
+
     # ------------------------------------------------------------ backups
+    def snapshot_to(self, dest: str | os.PathLike) -> Path:
+        """A consistent copy taken through a SEPARATE read connection, so it never holds the banking lock.
+
+        In WAL mode a reader does not block writers: the copy is one read snapshot (SQLite's online backup API, a single step), however
+        busy the bot is, and banking carries on while it runs. The copy is integrity-checked and moved into place atomically."""
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".partial")
+        tmp.unlink(missing_ok=True)
+        src = sqlite3.connect(str(self.path), timeout=60)
+        try:
+            src.execute("PRAGMA query_only = ON")
+            target = sqlite3.connect(str(tmp))
+            try:
+                src.backup(target)
+            finally:
+                target.close()
+        finally:
+            src.close()
+        check = sqlite3.connect(str(tmp))
+        try:
+            result = check.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            check.close()
+        if result != "ok":
+            tmp.unlink(missing_ok=True)
+            raise DatabaseError(f"Snapshot failed its integrity check: {result}")
+        os.replace(tmp, dest)
+        return dest
+
     def backup_to(self, dest: str | os.PathLike) -> Path:
         """Make a consistent copy of the live database (safe while the bot runs)."""
         dest = Path(dest)

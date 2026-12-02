@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
+from pathlib import Path
 import datetime as dt
 import logging
 
@@ -9,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from . import cmds_admin, cmds_audit, cmds_backup, cmds_bulk, cmds_chart, cmds_convert, cmds_deposit, cmds_disburse, cmds_dm, cmds_games, cmds_grant, cmds_loan, cmds_panel, cmds_report, cmds_shared_offshore, cmds_trade, cmds_offshore, cmds_econ, cmds_help, cmds_market, cmds_member
+from . import cmds_admin, cmds_audit, cmds_backup, cmds_bulk, cmds_chart, cmds_convert, cmds_deposit, cmds_disburse, cmds_dm, cmds_games, cmds_grant, cmds_loan, cmds_panel, cmds_report, cmds_shared_offshore, cmds_storage, cmds_trade, cmds_offshore, cmds_econ, cmds_help, cmds_market, cmds_member
 from . import ledger as L
 from .alerts import AlertService
 from .credentials import Crypto
@@ -68,6 +71,82 @@ class TunBankBot(commands.Bot):
             self.reg = tenancy.ServicesProxy(lambda: self.tenants)
             self.reg.platform = platform
         self._ready_once = False
+        self.storage = None
+        self._storage_last = 0.0
+        self._urgent_at = 0.0
+        self._build_storage()
+
+    def _storage_databases(self, include_platform: bool = False) -> list:
+        """[(name, Database)]: the home alliance, every other alliance and (when asked) the platform registry."""
+        out = [("home", self.db)]
+        if self.tenants is not None:
+            out += [(t.key, t.db) for t in self.tenants.all() if not t.is_home]
+        if include_platform and self.platform is not None:
+            out.append(("platform", self.platform.db))
+        return out
+
+    async def _storage_channel_notify(self, text: str, critical: bool):
+        """Post a storage alert in the private alert channel and, for critical ones, DM the named administrators. Needs no database write."""
+        from . import storage as S
+        cfg = S.alert_settings()
+        mention = discord.AllowedMentions(roles=True) if hasattr(discord, "AllowedMentions") else None
+        if cfg["channel_id"].isdigit():
+            ch = self.get_channel(int(cfg["channel_id"])) or await self.fetch_channel(int(cfg["channel_id"]))
+            body = (" ".join(f"<@&{r}>" for r in cfg["roles"]) + " " + text).strip()[:1900] if critical else text[:1900]
+            await ch.send(body, **({"allowed_mentions": mention} if mention else {}))
+        if critical:
+            for uid in [u for u in os.environ.get("STORAGE_ALERT_USER_IDS", "").replace(";", ",").split(",") if u.strip().isdigit()]:
+                try:
+                    user = self.get_user(int(uid)) or await self.fetch_user(int(uid))
+                    await user.send(text[:1900])
+                except Exception:  # noqa: BLE001
+                    log.warning("could not DM a storage alert to user %s", uid)
+
+    def _build_storage(self):
+        """The storage monitor and the off-site service, shared by every alliance (storage belongs to the host, not to one alliance)."""
+        from . import offsite as O
+        from . import storage as S
+        from .db import Database
+        from .gdrive import DriveClient
+        probe = None
+        url, key, sid = os.environ.get("PTERO_URL", ""), os.environ.get("PTERO_API_KEY", ""), os.environ.get("PTERO_SERVER_ID", "")
+        if url and key and sid:
+            probe = lambda: S.measure_pterodactyl_sync(url, key, sid)   # noqa: E731
+        root = Path(os.environ.get("STORAGE_ROOT") or Path(__file__).resolve().parent.parent)
+        monitor = S.Monitor(self.settings.data_dir, self.db, lambda: self._storage_databases(False), root=root, platform_probe=probe,
+                            notify_channel=self._storage_channel_notify, on_urgent=self._storage_urgent)
+        offsite = O.Offsite(self.settings.data_dir, DriveClient.from_env(), notify=lambda text, crit: monitor._tell(text, crit))
+        hub = S.Hub(monitor, offsite, lambda: self._storage_databases(True))
+        Database.fault_hooks.append(monitor.on_fault)
+        self.storage = hub
+        self.reg.storage = hub
+
+    async def _storage_urgent(self):
+        """At the URGENT level (60%): safe archival of closed months, approved cleanup, and VACUUM, each only if its own safety conditions hold.
+        At most every 6 hours. Nothing here ever deletes ledger, audit, PnW or tax records."""
+        from . import storage as S
+        if time.monotonic() - self._urgent_at < 6 * 3600:
+            return
+        self._urgent_at = time.monotonic()
+        done = []
+        for name, db in self._storage_databases(False):
+            try:
+                with self.db.read() as c:
+                    archive_on = cfg_int(c, "offsite_archive_enabled") == 1
+                if archive_on:
+                    for period in self.storage.offsite.months_to_archive(db)[:3]:
+                        r = await self.storage.offsite.archive_month(name, db, period)
+                        done.append(f"{name} archive {period}: {'ok' if r.ok else 'FAILED'}")
+                res = await asyncio.to_thread(S.run_cleanup, db, "system:storage")
+                if res["executed"]:
+                    done.append(f"{name} cleanup removed {sum(res['removed'].values()):,} rows of clutter")
+                m = await asyncio.to_thread(S.maintenance, db, self.settings.data_dir)
+                if m["vacuumed"]:
+                    done.append(f"{name} compacted: {m['reclaimed_bytes'] // S.MB} MB reclaimed")
+            except Exception:  # noqa: BLE001
+                log.exception("urgent storage action failed for %s", name)
+        if done:
+            await self.storage.monitor._tell("🟠 Storage urgent actions: " + "; ".join(done), False)
 
     def alliances(self) -> list:
         """The alliances background work runs for: just the home alliance in single mode."""
@@ -117,6 +196,7 @@ class TunBankBot(commands.Bot):
         economy = app_commands.Group(name="economy", description="Alliance revenue and expenditure reports (ECON)")
         games = app_commands.Group(name="games", description="Games: Spin of Fortune and more to come")
         gameset = app_commands.Group(name="gameset", description="Game prizes, payouts and settings (staff)")
+        storage_grp = app_commands.Group(name="storage", description="Storage, backups and archives (platform owner)")
         cmds_member.register(bank, nation, svc)
         cmds_econ.register(bank, svc)                 # must come first: defines svc.do_reconcile
         cmds_admin.register(bank, bankset, ledger, svc)
@@ -139,12 +219,13 @@ class TunBankBot(commands.Bot):
         cmds_report.register(economy, svc)
         cmds_dm.register(nation, svc)
         cmds_games.register(games, gameset, svc)
+        cmds_storage.register(storage_grp, svc)
         self.add_view(svc.panel_view())                                # the banking panel keeps working after restarts
         self.add_view(svc.game_panel_view())                           # the spin panel keeps working after restarts
         self.add_view(cmds_convert.ConversionPanelView(svc))          # the panel button keeps working after restarts
         self.tree.on_error = self.on_tree_error
 
-        for g in (bank, bankset, nation, tax, audit, ledger, chart, bulk, grant, deposit, loan, trade, offshore_grp, transfer, grantset, economy, games, gameset):
+        for g in (bank, bankset, nation, tax, audit, ledger, chart, bulk, grant, deposit, loan, trade, offshore_grp, transfer, grantset, economy, games, gameset, storage_grp):
             self.tree.add_command(g)
 
         if self.tenants is None:
@@ -310,9 +391,11 @@ class TunBankBot(commands.Bot):
         self.trade_loop.start()
         self.identity_loop.start()
         self.report_loop.start()
+        self.storage_loop.start()
+        self.offsite_loop.start()
 
     async def close(self):
-        for t in (self.scan_loop, self.recon_loop, self.backup_loop, self.audit_loop, self.trade_loop, self.identity_loop, self.report_loop):
+        for t in (self.scan_loop, self.recon_loop, self.backup_loop, self.audit_loop, self.trade_loop, self.identity_loop, self.report_loop, self.storage_loop, self.offsite_loop):
             t.cancel()
         await self.svc.pnw.close()
         self.db.close()
@@ -327,6 +410,11 @@ class TunBankBot(commands.Bot):
                 except Exception:  # noqa: BLE001
                     log.exception("could not close alliance %s cleanly", t.alliance_id)
             self.platform.db.close()
+        try:
+            from .db import Database
+            Database.fault_hooks[:] = [h for h in Database.fault_hooks if getattr(h, "__self__", None) is not (self.storage.monitor if self.storage else None)]
+        except Exception:  # noqa: BLE001
+            pass
         await super().close()
 
     # ------------------------------------------------------------- loops (each runs once per alliance, one after the other)
@@ -396,6 +484,27 @@ class TunBankBot(commands.Bot):
         """Nothing stays unannounced: any recorded change not yet in the audit channel is posted here."""
         await self.for_each_alliance(self._audit_one, "config audit flush")
 
+    @tasks.loop(seconds=60)
+    async def storage_loop(self):
+        """Measure disk use (every storage_check_seconds), alert, and protect banking when space runs low. Never raises."""
+        try:
+            with self.db.read() as c:
+                on, every = cfg_int(c, "storage_monitor_enabled") == 1, cfg_int(c, "storage_check_seconds")
+            if on and time.monotonic() - self._storage_last >= max(every, 30):
+                self._storage_last = time.monotonic()
+                await self.storage.monitor.run_once()
+        except Exception:  # noqa: BLE001
+            log.exception("storage monitor failed")
+
+    @tasks.loop(minutes=10)
+    async def offsite_loop(self):
+        """Weekly encrypted backups, monthly archives and restore tests for every database, one after the other. Never raises."""
+        for name, db in self._storage_databases(True):
+            try:
+                await self.storage.offsite.tick(name, db, config_db=self.db)
+            except Exception:  # noqa: BLE001
+                log.exception("off-site job failed for %s", name)
+
     async def _report_one(self, svc, db, settings):
         from . import econ_report
         await econ_report.send_due_reports(svc)
@@ -410,10 +519,27 @@ class TunBankBot(commands.Bot):
         target = settings.backup_dir / f"daily-{today}.db"
         if target.exists():
             return
+        import shutil
+        from . import storage as S
+        need = db.file_sizes()["db"] * 2 + 20 * S.MB
+        settings.backup_dir.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(settings.backup_dir).free < need:
+            log.error("daily local backup skipped: not enough free space (%s MB needed)", need // S.MB)
+            await self.storage.monitor._tell("🟠 The daily LOCAL backup was skipped because there is not enough free space. "
+                                             "The weekly off-site backup is unaffected. Free space (see /storage status).", True)
+            return
         await asyncio.to_thread(db.backup_to, target)
         with db.read() as conn:
-            keep = cfg_int(conn, "backup_keep_daily")
-        prune_backups(settings.backup_dir, keep_daily=max(7, keep))
+            keep = max(7, cfg_int(conn, "backup_keep_daily"))
+            age = S.verified_backup_age_days(conn)
+            local_keep = max(cfg_int(conn, "offsite_local_keep"), 2)
+            need_days = cfg_int(conn, "storage_require_backup_days")
+        keep_pre = 10
+        if age is not None and age <= need_days:
+            keep, keep_pre = local_keep, 3                     # a verified off-site copy exists: the local ones are only a convenience
+        elif self.storage.monitor.last is not None and S.RANK[self.storage.monitor.last.level] >= S.RANK["WARNING"]:
+            keep = min(keep, 3)                                # storage is tight and nothing off-site is verified yet: keep few, never fill the disk
+        prune_backups(settings.backup_dir, keep_daily=keep, keep_premigration=keep_pre)
         log.info("Daily backup written: %s", target)
 
     @tasks.loop(minutes=30)
@@ -438,5 +564,7 @@ class TunBankBot(commands.Bot):
     @identity_loop.before_loop
     @audit_loop.before_loop
     @report_loop.before_loop
+    @storage_loop.before_loop
+    @offsite_loop.before_loop
     async def _wait(self):
         await self.wait_until_ready()

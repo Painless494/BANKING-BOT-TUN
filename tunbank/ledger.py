@@ -175,6 +175,7 @@ def integrity_state(conn) -> dict:
         "emergency_lock": locked,
         "emergency_reason": get_state(conn, "emergency_reason", ""),
         "bank_paused": get_state(conn, "bank_paused") == "1",
+        "storage_gate": get_state(conn, "storage_gate") == "1",
         "open_events": len(sev),
         "gate_enabled": reconcile_gate_enabled(conn),
         "blocking_events": len(blocking_events(conn)),
@@ -212,6 +213,9 @@ def blocking_events(conn, nation_id: int | None = None) -> list:
     return out
 
 
+STORAGE_GATED_OPS = frozenset({"withdraw", "convert", "lock", "adjust", "import"})     # "release" only frees funds, so it stays allowed
+
+
 def assert_can_mutate(conn, nation_id: int | None, op: str) -> None:
     """Raise FinancialBlocked if this kind of money movement must not happen now.
 
@@ -225,6 +229,11 @@ def assert_can_mutate(conn, nation_id: int | None, op: str) -> None:
             "EMERGENCY LOCK is active - all financial changes are halted until "
             f"authorized staff review. Reason: {st['emergency_reason'] or 'not given'}"
         )
+    if op in STORAGE_GATED_OPS and st["storage_gate"]:
+        # Low storage: refuse NEW money movement BEFORE any record or send exists. Things already in progress finish; money that already left the
+        # bank is still booked (external.py deliberately does not call this); inbound deposits and tax records are still ingested.
+        from .storage import gate_message
+        raise FinancialBlocked(gate_message(conn))
     if op in ("withdraw", "convert") and st["bank_paused"]:
         raise FinancialBlocked("Withdrawals and conversions are paused by ECON (/bank unlock to resume)." if op == "convert"
                                else "Withdrawals are paused by ECON (/bank unlock to resume).")

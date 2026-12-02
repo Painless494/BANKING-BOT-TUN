@@ -79,6 +79,8 @@ CATALOG = {
     "gameset show": ("games", "BANKER"), "gameset payouts": ("games", "BANKER"), "gameset pay": ("games", "BANKER"), "gameset configure": ("games", "MINISTER"),
     "gameset prize": ("games", "MINISTER"), "gameset removeprize": ("games", "MINISTER"), "gameset defaults": ("games", "MINISTER"), "gameset panel": ("games", "MINISTER"),
     "gameset newseason": ("games", "MINISTER"), "gameset cancel": ("games", "MINISTER"),
+    "storage status": ("config", "ADMIN"), "storage check": ("config", "ADMIN"), "storage backup": ("config", "ADMIN"), "storage restoretest": ("config", "ADMIN"),
+    "storage archives": ("config", "ADMIN"), "storage cleanup": ("config", "ADMIN"), "storage maintenance": ("config", "ADMIN"),
     "economy report": ("tax", "FLAG:bank_view_alliance_holdings"), "economy auto": ("tax", "FLAG:bank_view_alliance_holdings"),
     "tax turns": ("tax", "FLAG:bank_view_tax"), "tax dashboard": ("tax", "FLAG:bank_view_tax"), "tax report": ("tax", "FLAG:bank_view_tax"), "tax profile": ("tax", "FLAG:bank_view_tax"), "tax brackets": ("tax", "FLAG:bank_view_tax"),
     "tax exemptions": ("tax", "FLAG:bank_view_tax"), "tax export": ("tax", "FLAG:bank_view_tax"),

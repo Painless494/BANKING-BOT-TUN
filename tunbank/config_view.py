@@ -37,7 +37,8 @@ G_SYS = "Backups & scanning"
 G_ICONS = "Resource icons"
 G_GRANTS = "Grants & transfers"
 G_GAMES = "Games"
-GROUPS = [G_ALERTS, G_MEMBERS, G_SAFETY, G_EXT, G_OFF, G_LOANS, G_GRANTS, G_GAMES, G_PRICE, G_TRADE, G_SYS, G_ICONS]
+G_STORAGE = "Storage & backups"
+GROUPS = [G_ALERTS, G_MEMBERS, G_SAFETY, G_EXT, G_OFF, G_LOANS, G_GRANTS, G_GAMES, G_STORAGE, G_PRICE, G_TRADE, G_SYS, G_ICONS]
 
 LEVELS = {"BANKER": "Banker and above", "MINISTER": "Minister and above", "ADMIN": "Admins only"}
 
@@ -131,6 +132,27 @@ SETTINGS: dict = {
     "games_show_odds": S(G_GAMES, "Members can see the odds", "toggle", "Off: members see the prizes only, never the chances. Staff always see the odds in /gameset show"),
     "spin_panel_channel_id": S(G_GAMES, "Spin panel channel", "hidden", "Set by /gameset panel"),
     "spin_panel_message_id": S(G_GAMES, "Spin panel message", "hidden", "Set by /gameset panel"),
+    "storage_monitor_enabled": S(G_STORAGE, "Storage monitor", "toggle", "Watch disk use; alert and protect banking when space runs low"),
+    "storage_check_seconds": S(G_STORAGE, "Storage check interval (seconds)", "count", "How often disk use is measured"),
+    "storage_pct_status": S(G_STORAGE, "Status level (% used)", "count", "Routine reporting"),
+    "storage_pct_warning": S(G_STORAGE, "Warning level (% used)", "count", "Alert to the designated administrators"),
+    "storage_pct_urgent": S(G_STORAGE, "Urgent level (% used)", "count", "Urgent alert; safe archive and approved cleanup"),
+    "storage_pct_critical": S(G_STORAGE, "Critical level (% used)", "count", "An administrator must act"),
+    "storage_gate_pct": S(G_STORAGE, "Emergency gate (% used)", "count", "New money movement is refused at this level or when the free-space floor below is reached"),
+    "storage_gate_free_mb": S(G_STORAGE, "Emergency gate (MB free)", "count", "...or at or below this many MB free, whichever comes first"),
+    "storage_realert_hours": S(G_STORAGE, "Repeat alerts every (hours)", "count", "While storage stays at warning or worse"),
+    "storage_capacity_mb": S(G_STORAGE, "Capacity override (MB)", "text", "Only when the host does not report it, e.g. 512 on ConsoleX. Blank = detect"),
+    "offsite_backup_enabled": S(G_STORAGE, "Weekly off-site backup", "toggle", "Encrypted full backup uploaded to Google Drive"),
+    "offsite_backup_weekday": S(G_STORAGE, "Backup weekday (0=Mon..6=Sun, UTC)", "count", "", zero="Monday"),
+    "offsite_backup_hour_utc": S(G_STORAGE, "Backup hour (UTC)", "count", "", zero="Midnight"),
+    "offsite_archive_enabled": S(G_STORAGE, "Monthly archive", "toggle", "Encrypted copy of last month's records uploaded to Google Drive. Nothing is deleted"),
+    "offsite_local_keep": S(G_STORAGE, "Local backup copies kept", "count", "Only trimmed once an off-site copy is verified"),
+    "offsite_prune_external": S(G_STORAGE, "Prune old external backups", "toggle", "Weekly 8 weeks, monthly 12 months. Off by default"),
+    "storage_cleanup_enabled": S(G_STORAGE, "Clean non-evidentiary clutter", "toggle", "Off: only a dry-run report. Never touches ledger, audit, PnW or tax records"),
+    "storage_keep_alert_log_days": S(G_STORAGE, "Keep alert log (days)", "count", "Cleanup retention"),
+    "storage_keep_notifications_days": S(G_STORAGE, "Keep delivered DM records (days)", "count", "Cleanup retention"),
+    "storage_keep_recon_days": S(G_STORAGE, "Keep every reconciliation run (days)", "count", "Then one per day is kept"),
+    "storage_require_backup_days": S(G_STORAGE, "Verified backup must be newer than (days)", "count", "Required before cleanup or VACUUM"),
     "no_daily_cash_enabled": S(G_GRANTS, "Allow the no_daily_cash option", "toggle", "Off until the owner confirms the exact rule; /transfer raws refuses the option while off"),
     "pnw_rule_overrides": S(G_GRANTS, "Game-rule corrections", "hidden", "Change with /grantset rule"),
     "disburse_live_kinds": S(G_GRANTS, "Disbursements allowed to send", "words", "Empty = previews only. Change with /grantset live"),
