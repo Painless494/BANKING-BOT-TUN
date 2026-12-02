@@ -1,0 +1,8 @@
+# For hosts with a small disk (for example ConsoleX, 512 MB): everything the bank needs WITHOUT the chart packages
+# (matplotlib pulls in numpy, pillow, fonttools ... roughly 100 MB). /chart then says charts are not installed; nothing else is affected.
+# Railway keeps using requirements.txt, unchanged.
+discord.py>=2.5,<3
+aiohttp>=3.9,<4
+python-dotenv>=1.0,<2
+openpyxl>=3.1,<4
+cryptography>=42

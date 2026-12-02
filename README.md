@@ -50,3 +50,7 @@ python -m unittest discover -s tests
 
 ## Several alliances
 See `docs/24_MULTI_ALLIANCE_OPERATIONS.md` (off unless `MULTI_ALLIANCE=1`) and `docs/20_MULTI_ALLIANCE_PLAN.md`.
+
+
+## Storage, backups and recovery
+See `docs/28_STORAGE_AUDIT.md`, `docs/29_STORAGE_SETUP.md`, `docs/30_RECOVERY_RUNBOOK.md` and `docs/31_STORAGE_RETENTION.md`.

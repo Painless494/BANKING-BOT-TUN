@@ -1,0 +1,22 @@
+# Copy to .github/workflows/storage-watch.yml in YOUR repository, then add these repository secrets:
+#   PTERO_URL, PTERO_API_KEY (a client API key, read-only is enough), PTERO_SERVER_ID, DISCORD_WEBHOOK_URL, STORAGE_ALERT_ROLE_IDS
+# This watches the host independently of the bot: if the bot crashes or hangs, this still reports the disk and the server state.
+name: storage-watch
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python scripts/external_watch.py
+        env:
+          PTERO_URL: ${{ secrets.PTERO_URL }}
+          PTERO_API_KEY: ${{ secrets.PTERO_API_KEY }}
+          PTERO_SERVER_ID: ${{ secrets.PTERO_SERVER_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          STORAGE_ALERT_ROLE_IDS: ${{ secrets.STORAGE_ALERT_ROLE_IDS }}
